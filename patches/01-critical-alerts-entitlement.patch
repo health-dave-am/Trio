@@ -1,0 +1,55 @@
+diff --git a/Trio/Resources/Trio.entitlements b/Trio/Resources/Trio.entitlements
+index 331e81c59..b62b608e9 100644
+--- a/Trio/Resources/Trio.entitlements
++++ b/Trio/Resources/Trio.entitlements
+@@ -16,6 +16,8 @@
+ 	</array>
+ 	<key>com.apple.developer.usernotifications.time-sensitive</key>
+ 	<true/>
++	<key>com.apple.developer.usernotifications.critical-alerts</key>
++	<true/>
+ 	<key>com.apple.security.application-groups</key>
+ 	<array>
+ 		<string>$(APP_GROUP_ID)</string>
+diff --git a/Trio/Sources/Application/TrioApp.swift b/Trio/Sources/Application/TrioApp.swift
+index 1bfccd4f5..a04ac3afd 100644
+--- a/Trio/Sources/Application/TrioApp.swift
++++ b/Trio/Sources/Application/TrioApp.swift
+@@ -447,6 +447,24 @@ extension Notification.Name {
+         }
+ 
+         Task { await CriticalAlertAlarmScheduler.requestAuthorization() }
++        requestCriticalAlertAuthorizationIfNeeded()
++    }
++
++    /// Onboarding asks for Critical Alerts, but users who onboarded before this build carried
++    /// Apple's Critical Alerts entitlement were never asked. iOS shows the prompt once; after the
++    /// user has decided, or while notifications are not authorized at all, this is a no-op.
++    private func requestCriticalAlertAuthorizationIfNeeded() {
++        let center = UNUserNotificationCenter.current()
++        center.getNotificationSettings { settings in
++            guard settings.authorizationStatus == .authorized, settings.criticalAlertSetting != .enabled else {
++                return
++            }
++            center.requestAuthorization(options: [.badge, .sound, .alert, .criticalAlert]) { _, error in
++                if let error {
++                    warning(.alerts, "Critical alert authorization request failed", error: error)
++                }
++            }
++        }
+     }
+ 
+     func configureTabBarAppearance() {
+diff --git a/Trio/Sources/Services/UserNotifications/UserNotificationsManager.swift b/Trio/Sources/Services/UserNotifications/UserNotificationsManager.swift
+index 8584391ed..a96838ab0 100644
+--- a/Trio/Sources/Services/UserNotifications/UserNotificationsManager.swift
++++ b/Trio/Sources/Services/UserNotifications/UserNotificationsManager.swift
+@@ -188,7 +188,7 @@ final class BaseUserNotificationsManager: NSObject, UserNotificationsManager, In
+ 
+     func requestNotificationPermissions(completion: @escaping (Bool) -> Void) {
+         debug(.alerts, "Requesting notification permission")
+-        notificationCenter.requestAuthorization(options: [.badge, .sound, .alert]) { granted, error in
++        notificationCenter.requestAuthorization(options: [.badge, .sound, .alert, .criticalAlert]) { granted, error in
+             if granted {
+                 info(.alerts, "Notification permission granted")
+                 DispatchQueue.main.async {
