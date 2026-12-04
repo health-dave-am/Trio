@@ -1,0 +1,189 @@
+diff --git a/Trio/Sources/Services/Alerts/TrioAlertManager.swift b/Trio/Sources/Services/Alerts/TrioAlertManager.swift
+index 79039d34a..6b3553e79 100644
+--- a/Trio/Sources/Services/Alerts/TrioAlertManager.swift
++++ b/Trio/Sources/Services/Alerts/TrioAlertManager.swift
+@@ -78,6 +78,19 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+     /// off the main actor so `issueAlert` can decide synchronously whether
+     /// AlarmKit will sound this alert.
+     private var alarmKitAvailable = false
++    /// Mirror of iOS's Critical Alerts setting, cached so `issueAlert` can read
++    /// it synchronously. False until the first refresh returns, which errs
++    /// toward sounding the fallbacks. See `needsFallbackAudio`. Guarded by
++    /// `queue`.
++    private var criticalAlertsAuthorized = false
++    /// Alerts issued while Critical Alerts were authorized: iOS sounds their
++    /// notification, so no fallback channel is owed. Recorded once per issue,
++    /// because a `.delayed` alert's notification is armed long before its
++    /// fallback would fire and the two must agree: a notification silenced
++    /// for AlarmKit plus a fallback skipped later would be a silent alarm.
++    /// Emptied when the authorization is found revoked. Unknown alerts
++    /// (cold-start replay) get the fallback. Guarded by `queue`.
++    private var soundedByNotification = Set<Alert.Identifier>()
+ 
+     let modalScheduler: TrioModalAlertScheduler
+     private let userNotificationScheduler: TrioUserNotificationAlertScheduler
+@@ -120,6 +133,8 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+             alarmKitAvailable = alarmScheduler?.isAuthorizedAndAvailable ?? false
+         }
+ 
++        refreshCriticalAlertsAuthorization()
++
+         // AlarmKit's Stop button runs an AppIntent in a fresh process slice
+         // with no reference to this manager, so it routes through the shared
+         // bridge. Register here; taps queued before this point are flushed.
+@@ -144,6 +159,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+     }
+ 
+     @objc private func reconcileBannersWithDeliveredNotifications() {
++        refreshCriticalAlertsAuthorization()
+         Task { @MainActor [weak self] in
+             guard let self else { return }
+             if alarmScheduler == nil { alarmScheduler = CriticalAlertAlarmScheduler() }
+@@ -197,6 +213,7 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+     /// Only fires for immediate-trigger alerts; delayed/repeating go
+     /// through UNNotification at fire time. No-op when muted or non-critical.
+     private func playCriticalAudioFallbackIfNeeded(_ alert: Alert, muted: Bool) {
++        guard !queue.sync(execute: { soundedByNotification.contains(alert.identifier) }) else { return }
+         guard alert.interruptionLevel == .critical, !muted else { return }
+         // Honor `playsSound: false` (alert was issued with sound: nil) —
+         // user explicitly opted out of audio on this alarm.
+@@ -213,6 +230,36 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+         }
+     }
+ 
++    /// Whether a channel other than the notification's own sound (AlarmKit, or
++    /// the in-app player) has to sound this alert.
++    ///
++    /// Those channels exist for builds without Apple's Critical Alerts
++    /// entitlement. Once the user has authorized critical alerts, iOS plays
++    /// the notification's critical sound through Silent and Focus even when
++    /// Trio is not running, so the fallbacks stand down instead of doubling
++    /// the alarm. If critical alerts are denied, the fallbacks run as before.
++    /// Static so tests can exercise it without the Swinject graph.
++    static func needsFallbackAudio(for alert: Alert, muted: Bool, criticalAlertsAuthorized: Bool) -> Bool {
++        !criticalAlertsAuthorized
++            && alert.interruptionLevel == .critical
++            && alert.sound?.filename != nil
++            && !muted
++    }
++
++    /// Re-reads iOS's Critical Alerts setting into `criticalAlertsAuthorized`.
++    /// Called at init, on foreground and after each issued alert, so a change
++    /// made in iOS Settings takes effect one alert later at the latest.
++    private func refreshCriticalAlertsAuthorization() {
++        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
++            let authorized = settings.authorizationStatus == .authorized && settings.criticalAlertSetting == .enabled
++            self?.queue.async {
++                self?.criticalAlertsAuthorized = authorized
++                // Revoked: alerts already armed are owed their fallback again.
++                if !authorized { self?.soundedByNotification.removeAll() }
++            }
++        }
++    }
++
+     @MainActor private func playAudioFallback(soundNamed soundName: String, for identifier: Alert.Identifier) {
+         if criticalAudioPlayer == nil { criticalAudioPlayer = CriticalAlertAudioPlayer() }
+         criticalAudioOwner = identifier
+@@ -286,10 +333,17 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
+         modalScheduler.schedule(effective)
+         // AlarmKit sounds critical alerts itself; posting the notification with
+         // a sound too would play the tone twice, at once.
++        let criticalAuthorized: Bool = queue.sync {
++            if criticalAlertsAuthorized {
++                soundedByNotification.insert(effective.identifier)
++            } else {
++                soundedByNotification.remove(effective.identifier)
++            }
++            return criticalAlertsAuthorized
++        }
++        refreshCriticalAlertsAuthorization()
+         let alarmKitWillSound = alarmKitAvailable
+-            && effective.interruptionLevel == .critical
+-            && effective.sound?.filename != nil
+-            && !muted
++            && Self.needsFallbackAudio(for: effective, muted: muted, criticalAlertsAuthorized: criticalAuthorized)
+         userNotificationScheduler.schedule(
+             effective,
+             muted: muted,
+diff --git a/TrioTests/CriticalAlertChannelTests.swift b/TrioTests/CriticalAlertChannelTests.swift
+new file mode 100644
+index 000000000..926ef0284
+--- /dev/null
++++ b/TrioTests/CriticalAlertChannelTests.swift
+@@ -0,0 +1,76 @@
++import Foundation
++import LoopKit
++import Testing
++
++@testable import Trio
++
++/// Pins which channel sounds a critical alert. With Apple's Critical Alerts
++/// entitlement authorized, the notification's own critical sound is the only
++/// channel; AlarmKit and the in-app player are fallbacks for when it is not.
++@Suite("Trio Alerts: critical alert audio channel") struct CriticalAlertChannelTests {
++    private func makeAlert(
++        interruptionLevel: LoopKit.Alert.InterruptionLevel = .critical,
++        sound: LoopKit.Alert.Sound? = .sound(name: "alarm.caf")
++    ) -> LoopKit.Alert {
++        let content = LoopKit.Alert.Content(
++            title: "Title",
++            body: "Body",
++            acknowledgeActionButtonLabel: "OK"
++        )
++        return LoopKit.Alert(
++            identifier: LoopKit.Alert.Identifier(
++                managerIdentifier: "trio.test",
++                alertIdentifier: "critical"
++            ),
++            foregroundContent: content,
++            backgroundContent: content,
++            trigger: .immediate,
++            interruptionLevel: interruptionLevel,
++            sound: sound
++        )
++    }
++
++    @Test("Authorized critical alerts need no fallback audio") func authorizedSkipsFallback() {
++        #expect(
++            !BaseTrioAlertManager.needsFallbackAudio(for: makeAlert(), muted: false, criticalAlertsAuthorized: true)
++        )
++    }
++
++    @Test("Without critical alert authorization the fallback still sounds") func unauthorizedKeepsFallback() {
++        #expect(
++            BaseTrioAlertManager.needsFallbackAudio(for: makeAlert(), muted: false, criticalAlertsAuthorized: false)
++        )
++    }
++
++    @Test("Non-critical alerts never need fallback audio") func nonCriticalNeverNeedsFallback() {
++        for level in [LoopKit.Alert.InterruptionLevel.active, .timeSensitive] {
++            for authorized in [true, false] {
++                #expect(
++                    !BaseTrioAlertManager.needsFallbackAudio(
++                        for: makeAlert(interruptionLevel: level),
++                        muted: false,
++                        criticalAlertsAuthorized: authorized
++                    )
++                )
++            }
++        }
++    }
++
++    @Test("Muted alerts need no fallback audio") func mutedNeedsNoFallback() {
++        #expect(
++            !BaseTrioAlertManager.needsFallbackAudio(for: makeAlert(), muted: true, criticalAlertsAuthorized: false)
++        )
++    }
++
++    @Test("Alerts without a sound file need no fallback audio") func soundlessNeedsNoFallback() {
++        for sound in [LoopKit.Alert.Sound?.none, .vibrate] {
++            #expect(
++                !BaseTrioAlertManager.needsFallbackAudio(
++                    for: makeAlert(sound: sound),
++                    muted: false,
++                    criticalAlertsAuthorized: false
++                )
++            )
++        }
++    }
++}
